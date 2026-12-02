@@ -9,7 +9,7 @@ services:
  
   # ── Application ────────────────────────────────────────────────────────────
   api:
-    image: 192.168.0.140:5000/yt-stack-api:latest
+    image: 192.168.1.101:5000/yt-stack-api:latest
 #    build:
 #      context: ./services/api
 #      dockerfile: Dockerfile
@@ -35,7 +35,7 @@ services:
           memory: 512mb
 
   worker1:
-    image: 192.168.0.140:5000/yt-stack-worker1:latest
+    image: 192.168.1.101:5000/yt-stack-worker1:latest
 #    build:
 #      context: ./services/worker1
 #      dockerfile: Dockerfile
@@ -60,7 +60,7 @@ services:
           memory: 512mb
 
   worker2:
-    image: 192.168.0.140:5000/yt-stack-worker2:latest
+    image: 192.168.1.101:5000/yt-stack-worker2:latest
 #    build:
 #      context: ./services/worker2
 #      dockerfile: Dockerfile
@@ -85,7 +85,7 @@ services:
           memory: 512mb
 
   worker3:
-    image: 192.168.0.140:5000/yt-stack-worker3:latest
+    image: 192.168.1.101:5000/yt-stack-worker3:latest
     user: 1000:1000
 #    build:
 #      context: ./services/worker3
@@ -112,7 +112,7 @@ services:
           memory: 512mb
 
   worker4:
-    image: 192.168.0.140:5000/yt-stack-worker4:latest
+    image: 192.168.1.101:5000/yt-stack-worker4:latest
     user: 1000:1000
 #    build:
 #      context: ./services/worker4
