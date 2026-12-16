@@ -5,14 +5,12 @@ const path       = require('path');
 const { google } = require('googleapis');
 const { ytAuth } = require('../lib/ytAuth');
 const { incrementQuota } = require('../lib/quota');
-const {
-  check_if_filename_exists_in_registry,
-  persistUpload,
-  queueOrphan,
-  recoverOrphans,
-} = require('../lib/registry');
 
-const DB_WRITE_ATTEMPTS = Number(process.env.DB_WRITE_ATTEMPTS ?? 3);
+// Required lazily: uploadBatch.js requires this file, so a top-level require
+// would be circular and leave these functions undefined.
+const registry = () => require('./uploadBatch');
+
+const DB_WRITE_ATTEMPTS = Math.max(1, Number(process.env.DB_WRITE_ATTEMPTS) || 3);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
@@ -28,9 +26,12 @@ async function uploadVideo(filePath, title, log) {
   const yt  = google.youtube({ version: 'v3', auth: ytAuth() });
   const prv = process.env.PRIVACY_STATUS ?? 'unlisted';
 
-  const filename   = path.basename(filePath);
+  const filename = path.basename(filePath);
+  // The media file's own folder, stored in videos.grouped_name.
   const groupedName = path.basename(path.dirname(filePath));
-  const playlistId = process.env.YT_UPLOADS_PLAYLIST_ID ?? 'unknown';
+  // Same ID the duplicate check uses. Resolved BEFORE uploading, so a failure
+  // here cannot leave an unrecorded video on YouTube.
+  const playlistId = await registry().resolvePlaylistId(log);
 
   // ── 1. Upload (stream is ALWAYS destroyed, success or failure) ───────────
   const stream = fs.createReadStream(filePath);
@@ -69,7 +70,7 @@ async function uploadVideo(filePath, title, log) {
   let lastErr;
   for (let attempt = 1; attempt <= DB_WRITE_ATTEMPTS; attempt++) {
     try {
-      await persistUpload(record);
+      await registry().persistUpload(record);
       return { url, videoId, filename, title: record.title, orphaned: false };
     } catch (err) {
       lastErr = err;
@@ -78,7 +79,7 @@ async function uploadVideo(filePath, title, log) {
     }
   }
 
-  const queued = await queueOrphan(record);
+  const queued = await registry().queueOrphan(record);
   await log.error(
     queued
       ? `Video ${videoId} (${filename}) is on YouTube but NOT in Postgres — queued in Redis, will be synced before the next upload/startup. Cause: ${lastErr.message}`
@@ -93,12 +94,14 @@ async function handleSingle(job) {
   const { filePath, title } = job.data;
   await log.info(`Single upload: ${filePath}`);
 
+  const { recoverOrphans, resolvePlaylistId, check_if_filename_exists_in_registry } = registry();
+
   // Replay any parked uploads FIRST so the dedup check below sees them.
   await recoverOrphans(log);
 
   // Dedup guard: check the registry BEFORE calling YouTube.
-  const filename     = path.basename(filePath);
-  const playlistId   = process.env.YT_UPLOADS_PLAYLIST_ID ?? 'unknown';
+  const filename      = path.basename(filePath);
+  const playlistId    = await resolvePlaylistId(log);
   const alreadyExists = await check_if_filename_exists_in_registry(playlistId, filename);
 
   if (alreadyExists) {

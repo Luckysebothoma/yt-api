@@ -5,11 +5,19 @@ require('dotenv/config');
  * Upload batch job + Registry service (single file, CommonJS)
  * ===========================================================
  * Exports: handleBatch  (BullMQ job "upload-batch", used by src/index.js)
- *          + the registry functions (same API as lib/registry.js)
+ *          + registry & folder-resume helpers
  *
  * NOTE: must stay CommonJS. Do NOT mix `import` and `require`, and do NOT use
  * `export default` — index.js does `const { handleBatch } = require(...)`,
  * which returns `undefined` for an ES-module default export.
+ *
+ * Folder layout: UPLOAD_DIR/<folder>/.../<media>. No "grouped" folder is needed.
+ * Folders are walked lazily, one at a time, in a stable sorted order. Redis holds:
+ *   - the last opened folder, so the next job resumes there
+ *   - a per-folder index (mtime, sub-folders, done flag), so an unchanged,
+ *     finished folder costs one stat() instead of a rescan and duplicate check
+ *   - known filenames, checked before Postgres
+ *   - a lock, so two batch jobs never upload the same folder at once
  *
  * Registry: three-tier lookup for the video-ID set (Redis -> Postgres -> YouTube API).
  * Filename duplicate checks go to Postgres (plus the Redis orphan queue).
@@ -19,6 +27,7 @@ require('dotenv/config');
  */
 
 const fs          = require('fs');
+const { randomUUID } = require('crypto');
 const path        = require('path');
 const { google }  = require('googleapis');
 const { getRedis } = require('../lib/redis');
@@ -31,14 +40,64 @@ const {
 } = require('../lib/quota');
 
 // ── Config ────────────────────────────────────────────────────────────────
+function parsePositiveInt(raw, fallback, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < min || n > max) {
+    return fallback;
+  }
+  return n;
+}
 
-const REGISTRY_CACHE_TTL_SECS    = Number(process.env.REGISTRY_CACHE_TTL_SECS    ?? 3600);
-const REGISTRY_PG_SYNC_MAX_AGE_H = Number(process.env.REGISTRY_PG_SYNC_MAX_AGE_H ?? 24);
+function parseExtensions(raw) {
+  const defaults = ['.mp4', '.mkv', '.mov', '.avi', '.flv', '.wmv'];
+  if (!raw || typeof raw !== 'string') return new Set(defaults);
+  const parsed = raw
+    .split(',')
+    .map((ext) => ext.trim().toLowerCase())
+    .filter(Boolean)
+    .map((ext) => (ext.startsWith('.') ? ext : `.${ext}`));
+  return parsed.length > 0 ? new Set(parsed) : new Set(defaults);
+}
+
+const REGISTRY_CACHE_TTL_SECS    = parsePositiveInt(process.env.REGISTRY_CACHE_TTL_SECS, 3600, { min: 1 });
+const REGISTRY_PG_SYNC_MAX_AGE_H = parsePositiveInt(process.env.REGISTRY_PG_SYNC_MAX_AGE_H, 24, { min: 1 });
 const PLAYLIST_ID_ENV            = process.env.YT_UPLOADS_PLAYLIST_ID ?? null;
 const ORPHAN_KEY                 = 'yt:orphaned_uploads';
 
-const redisKeyFor = (playlistId) => `yt:registry:${playlistId}`;
+const UPLOAD_ROOT_DIR            = path.resolve(process.env.UPLOAD_DIR || '/media');
+const UPLOAD_SCAN_MAX_DEPTH      = parsePositiveInt(process.env.UPLOAD_SCAN_MAX_DEPTH, 10, { min: 0, max: 100 });
+const UPLOAD_BATCH_SIZE          = parsePositiveInt(process.env.UPLOAD_BATCH_SIZE, 5, { min: 1, max: 500 });
+const UPLOAD_LAST_FOLDER_TTL_SECS = parsePositiveInt(process.env.UPLOAD_LAST_FOLDER_TTL_SECS, 2592000, { min: 1 });
+const UPLOAD_LOCK_TTL_SECS       = parsePositiveInt(process.env.UPLOAD_LOCK_TTL_SECS, 300, { min: 30 });
+const VIDEO_EXT                  = parseExtensions(process.env.UPLOAD_MEDIA_EXTENSIONS);
+const SKIP_DIR_NAMES             = new Set(['skipped', 'uploaded']);
 
+const redisKeyFor       = (playlistId) => `yt:registry:${playlistId}`;
+const filenamesKeyFor   = (playlistId) => `yt:registry_filenames:${playlistId}`;
+const lastFolderKeyFor  = (playlistId) => `yt:last_opened_folder:${playlistId}`;
+const lockKeyFor        = (playlistId) => `yt:batch_lock:${playlistId}`;
+// Extensions are part of the key: changing them invalidates old "done" flags.
+const folderIndexKeyFor = (playlistId) => `yt:folder_index:${playlistId}:${[...VIDEO_EXT].sort().join('')}`;
+
+function comparePaths(a, b) {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+}
+
+function isPathInsideRoot(targetPath, rootPath) {
+  const resolvedRoot = path.resolve(rootPath);
+  const resolvedTarget = path.resolve(targetPath);
+  const relative = path.relative(resolvedRoot, resolvedTarget);
+  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+function isSameOrInsideRoot(targetPath, rootPath) {
+  const resolvedRoot = path.resolve(rootPath);
+  const resolvedTarget = path.resolve(targetPath);
+  if (resolvedTarget === resolvedRoot) return true;
+  return isPathInsideRoot(resolvedTarget, resolvedRoot);
+}
 // ── Tier 1: Redis ────────────────────────────────────────────────────────
 
 async function redisLoad(playlistId) {
@@ -80,6 +139,168 @@ async function redisAppend(playlistId, videoId) {
   }
 }
 
+// ── Folder cursor (last opened folder) ───────────────────────────────────
+
+/** Returns { folderPath, finished } or null. Also reads the old plain-path value. */
+async function getLastOpenedFolder(playlistId) {
+  try {
+    const raw = (await getRedis().get(lastFolderKeyFor(playlistId)))?.trim();
+    if (!raw) return null;
+    const value = raw.startsWith('{') ? JSON.parse(raw) : { folderPath: raw };
+    const { folderPath, finished = false } = value;
+    // The folder may since have been deleted; its sort position is still valid.
+    if (typeof folderPath !== 'string' || !path.isAbsolute(folderPath)) return null;
+    if (!isSameOrInsideRoot(folderPath, UPLOAD_ROOT_DIR)) return null;
+    return { folderPath: path.resolve(folderPath), finished: Boolean(finished) };
+  } catch (err) {
+    console.warn(`[resume] Could not read last opened folder: ${err.message}`);
+    return null;
+  }
+}
+
+/** finished=true means the next job starts AFTER this folder. Never throws. */
+async function saveLastOpenedFolder(playlistId, folderPath, finished = false) {
+  if (!isSameOrInsideRoot(folderPath, UPLOAD_ROOT_DIR)) return false;
+  try {
+    await getRedis().setex(
+      lastFolderKeyFor(playlistId),
+      UPLOAD_LAST_FOLDER_TTL_SECS,
+      JSON.stringify({ folderPath: path.resolve(folderPath), finished }),
+    );
+    return true;
+  } catch (err) {
+    console.warn(`[resume] Could not save last opened folder: ${err.message}`);
+    return false;
+  }
+}
+
+// ── Lazy folder discovery ────────────────────────────────────────────────
+
+/**
+ * Read ONE folder. A folder marked done whose mtime has not changed is served
+ * from Redis without listing it. Returns null if it cannot be read.
+ */
+async function readFolder(playlistId, dir) {
+  try {
+    const { mtimeMs } = await fs.promises.stat(dir);
+
+    try {
+      const raw = await getRedis().hget(folderIndexKeyFor(playlistId), dir);
+      const cached = raw ? JSON.parse(raw) : null;
+      if (cached?.done && cached.mtimeMs === mtimeMs) {
+        return { dir, mtimeMs, dirs: cached.dirs, files: [], done: true };
+      }
+    } catch (err) {
+      console.warn(`[scanner] Folder index unavailable for ${dir}: ${err.message}`);
+    }
+
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    const dirs = [];
+    const files = [];
+    for (const entry of entries) {
+      // Hidden entries are skipped; symlinks are neither isDirectory() nor isFile().
+      if (entry.name.startsWith('.')) continue;
+      if (entry.isDirectory()) {
+        if (!SKIP_DIR_NAMES.has(entry.name)) dirs.push(entry.name);
+      } else if (entry.isFile() && VIDEO_EXT.has(path.extname(entry.name).toLowerCase())) {
+        files.push(path.join(dir, entry.name));
+      }
+    }
+    return { dir, mtimeMs, dirs: dirs.sort(comparePaths), files: files.sort(comparePaths), done: false };
+  } catch (err) {
+    console.warn(`[scanner] Unreadable folder skipped (${dir}): ${err.message}`);
+    return null;
+  }
+}
+
+/** mtime is taken BEFORE listing, so files added mid-job force a rescan. */
+async function saveFolderState(playlistId, folder, done) {
+  try {
+    const key = folderIndexKeyFor(playlistId);
+    await getRedis().hset(key, folder.dir, JSON.stringify({
+      mtimeMs: folder.mtimeMs, dirs: folder.dirs, done,
+    }));
+    await getRedis().expire(key, UPLOAD_LAST_FOLDER_TTL_SECS);
+  } catch (err) {
+    console.warn(`[scanner] Could not save folder state for ${folder.dir}: ${err.message}`);
+  }
+}
+
+const segments = (dir) => path.relative(UPLOAD_ROOT_DIR, dir).split(path.sep).filter(Boolean);
+
+/** Same order as the walk: parent first, then children sorted by name. */
+function compareFolders(a, b) {
+  const x = segments(a);
+  const y = segments(b);
+  for (let i = 0; i < Math.min(x.length, y.length); i += 1) {
+    const result = comparePaths(x[i], y[i]);
+    if (result !== 0) return result;
+  }
+  return x.length - y.length;
+}
+
+async function* walkFolders(playlistId, dir, depth, accept, prune) {
+  const folder = await readFolder(playlistId, dir);
+  if (!folder) return;
+  if (accept(dir)) yield folder;
+  if (depth >= UPLOAD_SCAN_MAX_DEPTH) return;
+
+  for (const name of folder.dirs) {
+    const child = path.join(dir, name);
+    if (!prune(child)) yield* walkFolders(playlistId, child, depth + 1, accept, prune);
+  }
+}
+
+/** Every folder once, starting at the cursor and wrapping around. */
+async function* foldersFromCursor(playlistId, cursor) {
+  const walk = (accept, prune) => walkFolders(playlistId, UPLOAD_ROOT_DIR, 0, accept, prune);
+  if (!cursor) {
+    yield* walk(() => true, () => false);
+    return;
+  }
+
+  const { folderPath, finished } = cursor;
+  const isAfter = (dir) => {
+    const c = compareFolders(dir, folderPath);
+    return c > 0 || (c === 0 && !finished);
+  };
+
+  // Cursor onwards: skip subtrees that sit entirely before it.
+  yield* walk(isAfter, (child) =>
+    compareFolders(child, folderPath) < 0 && !isSameOrInsideRoot(folderPath, child));
+  // Wrap around: everything not covered above.
+  yield* walk((dir) => !isAfter(dir), (child) => compareFolders(child, folderPath) > 0);
+}
+
+// ── Batch lock ───────────────────────────────────────────────────────────
+
+/** Returns a release() function, or null if another batch holds the lock. */
+async function acquireBatchLock(playlistId) {
+  const redis = getRedis();
+  const key = lockKeyFor(playlistId);
+  const token = randomUUID();
+  if (!(await redis.set(key, token, 'EX', UPLOAD_LOCK_TTL_SECS, 'NX'))) return null;
+
+  // Renew/release only while we still own the lock.
+  const ifOwner = (command, ...args) => redis.eval(
+    `if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('${command}', KEYS[1], unpack(ARGV, 2)) end return 0`,
+    1, key, token, ...args,
+  );
+  const heartbeat = setInterval(() => {
+    ifOwner('expire', UPLOAD_LOCK_TTL_SECS)
+      .catch((err) => console.warn(`[lock] Renew failed: ${err.message}`));
+  }, (UPLOAD_LOCK_TTL_SECS * 1000) / 3);
+
+  return async () => {
+    clearInterval(heartbeat);
+    try {
+      await ifOwner('del');
+    } catch (err) {
+      console.warn(`[lock] Release failed (expires on its own): ${err.message}`);
+    }
+  };
+}
+
 // ── Tier 2: Postgres ─────────────────────────────────────────────────────
 
 async function pgLoad(playlistId) {
@@ -119,7 +340,7 @@ async function pgUpsertBatch(playlistId, items) {
  * Durable record of a completed upload: `videos` + `yt_registry` in ONE
  * transaction. Idempotent (ON CONFLICT), so it is safe to replay.
  */
-async function persistUpload({ videoId, url, title, filename, groupedName, playlistId }) {
+async function persistUpload({ videoId, url, title, filename, groupedName = null, playlistId }) {
   const client = await db.connect();
   try {
     await client.query('BEGIN');
@@ -142,6 +363,7 @@ async function persistUpload({ videoId, url, title, filename, groupedName, playl
     );
 
     await client.query('COMMIT');
+    await cacheFilenames(playlistId, [filename]);
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch { /* connection may be gone */ }
     throw e;
@@ -236,57 +458,76 @@ async function recoverOrphans(log) {
   return recovered;
 }
 
-async function orphanHasFilename(playlistId, filename) {
+// ── Filename duplicate check ─────────────────────────────────────────────
+
+/** Never throws: Postgres stays the source of truth. */
+async function cacheFilenames(playlistId, filenames) {
+  const names = filenames.filter(Boolean).map((f) => String(f).toLowerCase());
+  if (!names.length) return;
   try {
-    const needle = String(filename).toLowerCase();
-    const orphans = await listOrphans();
-    return orphans.some(
-      (o) => o.playlistId === playlistId && String(o.filename ?? '').toLowerCase() === needle,
-    );
-  } catch {
-    return false;
+    const key = filenamesKeyFor(playlistId);
+    await getRedis().sadd(key, ...names);
+    await getRedis().expire(key, REGISTRY_CACHE_TTL_SECS);
+  } catch (err) {
+    console.warn(`[registry] Could not cache filenames: ${err.message}`);
   }
 }
 
 /**
- * All known filenames (lower-cased) for a playlist, incl. pending orphans.
- * One query up front lets the batch job skip already-uploaded files in memory
- * instead of hitting Postgres once per file.
+ * Which of these filenames are already uploaded? Returns a Set (lower-cased).
+ *   1. Redis set
+ *   2. ONE Postgres query for the misses. Rows synced from YouTube have no
+ *      filename, so those are matched on title = filename without extension.
+ *   3. Orphan queue (on YouTube, Postgres write still pending)
+ * A Redis miss is never trusted on its own. Throws if Postgres fails, so
+ * nothing is uploaded unchecked.
  */
-async function pgLoadFilenames(playlistId) {
+async function findKnownFilenames(playlistId, filenames) {
+  const names = [...new Set(filenames.map((f) => String(f).toLowerCase()))];
+  const known = new Set();
+  if (!names.length) return known;
+
+  try {
+    const pipeline = getRedis().pipeline();
+    names.forEach((n) => pipeline.sismember(filenamesKeyFor(playlistId), n));
+    (await pipeline.exec()).forEach(([err, hit], i) => {
+      if (!err && hit) known.add(names[i]);
+    });
+  } catch (err) {
+    console.warn(`[registry] Redis filename check failed: ${err.message}`);
+  }
+
+  const misses = names.filter((n) => !known.has(n));
+  if (!misses.length) return known;
+
+  const stem = (n) => path.basename(n, path.extname(n));
   const { rows } = await db.query(
-    'SELECT LOWER(filename) AS f FROM yt_registry WHERE playlist_id = $1 AND filename IS NOT NULL',
-    [playlistId],
+    `SELECT LOWER(filename) AS f, LOWER(title) AS t
+       FROM yt_registry
+      WHERE playlist_id = $1
+        AND (LOWER(filename) = ANY($2::text[])
+             OR (filename IS NULL AND LOWER(title) = ANY($3::text[])))`,
+    [playlistId, misses, misses.map(stem)],
   );
-  const set = new Set(rows.map((r) => r.f));
+  const byName = new Set(rows.map((r) => r.f).filter(Boolean));
+  const byTitle = new Set(rows.filter((r) => !r.f).map((r) => r.t));
+  const found = misses.filter((n) => byName.has(n) || byTitle.has(stem(n)));
+
   try {
     for (const o of await listOrphans()) {
-      if (o.playlistId === playlistId && o.filename) set.add(String(o.filename).toLowerCase());
+      const name = String(o.filename ?? '').toLowerCase();
+      if (o.playlistId === playlistId && misses.includes(name)) found.push(name);
     }
-  } catch { /* orphan queue unreadable — PG set is still valid */ }
-  return set;
+  } catch { /* orphan queue unreadable — PG result is still valid */ }
+
+  found.forEach((n) => known.add(n));
+  await cacheFilenames(playlistId, found);
+  return known;
 }
 
-/**
- * Filename-level duplicate check. Case-insensitive to stay consistent with
- * worker4's /duplicates endpoint, which groups on LOWER(filename).
- * Also consults the orphan queue so a file whose PG write is still pending
- * is not uploaded a second time.
- *
- * Callers MUST await this BEFORE uploading to YouTube.
- */
 async function check_if_filename_exists_in_registry(playlistId, filename) {
-  try {
-    const { rows } = await db.query(
-      'SELECT video_id FROM yt_registry WHERE playlist_id = $1 AND LOWER(filename) = LOWER($2)',
-      [playlistId, filename],
-    );
-    if (rows.length > 0) return true;
-    return await orphanHasFilename(playlistId, filename);
-  } catch (err) {
-    console.error('[registry] Error checking filename existence:', err);
-    throw err;
-  }
+  const known = await findKnownFilenames(playlistId, [filename]);
+  return known.has(String(filename).toLowerCase());
 }
 
 // ── Tier 3: YouTube API ──────────────────────────────────────────────────
@@ -294,8 +535,12 @@ async function check_if_filename_exists_in_registry(playlistId, filename) {
 async function resolvePlaylistId(log) {
   if (PLAYLIST_ID_ENV) return PLAYLIST_ID_ENV;
 
-  const cached = await getRedis().get('yt:uploads_playlist_id');
-  if (cached) return cached;
+  try {
+    const cached = await getRedis().get('yt:uploads_playlist_id');
+    if (cached) return cached;
+  } catch (err) {
+    console.warn(`[registry] Could not read cached playlist ID from Redis: ${err.message}`);
+  }
 
   const yt  = google.youtube({ version: 'v3', auth: ytAuth() });
   const res = await yt.channels.list({ part: ['contentDetails'], mine: true });
@@ -304,7 +549,11 @@ async function resolvePlaylistId(log) {
   const id = res.data.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
   if (!id) throw new Error('Could not resolve uploads playlist ID from YouTube API');
 
-  await getRedis().setex('yt:uploads_playlist_id', 86400, id);
+  try {
+    await getRedis().setex('yt:uploads_playlist_id', 86400, id);
+  } catch (err) {
+    console.warn(`[registry] Could not cache playlist ID in Redis: ${err.message}`);
+  }
   if (log) await log.info(`[registry] Resolved uploads playlist: ${id}`);
   return id;
 }
@@ -370,12 +619,16 @@ async function syncRegistry(jobId, log, { forceSync = false } = {}) {
 
   // Tier 1: Redis
   if (!forceSync) {
-    const redisIds = await redisLoad(playlistId);
-    if (redisIds) {
-      await log.info(`[registry] job=${jobId} tier=Redis hit — ${redisIds.length} videos`);
-      return new Set(redisIds);
+    try {
+      const redisIds = await redisLoad(playlistId);
+      if (redisIds) {
+        await log.info(`[registry] job=${jobId} tier=Redis hit — ${redisIds.length} videos`);
+        return new Set(redisIds);
+      }
+      await log.info(`[registry] job=${jobId} tier=Redis miss — checking PG`);
+    } catch (err) {
+      await log.warn(`[registry] job=${jobId} tier=Redis error (${err.message}) — checking PG`);
     }
-    await log.info(`[registry] job=${jobId} tier=Redis miss — checking PG`);
   }
 
   // Tier 2: Postgres
@@ -384,7 +637,11 @@ async function syncRegistry(jobId, log, { forceSync = false } = {}) {
 
   if (pgIds.length > 0 && !needRefresh) {
     await log.info(`[registry] job=${jobId} tier=PG hit — ${pgIds.length} videos`);
-    await redisWarm(playlistId, pgIds);
+    try {
+      await redisWarm(playlistId, pgIds);
+    } catch (err) {
+      console.warn(`[registry] Could not warm Redis cache: ${err.message}`);
+    }
     return new Set(pgIds);
   }
 
@@ -396,7 +653,11 @@ async function syncRegistry(jobId, log, { forceSync = false } = {}) {
   if (quotaUsed >= QUOTA_DAILY_LIMIT) {
     if (pgIds.length > 0) {
       await log.warn(`[registry] job=${jobId} quota exhausted — falling back to stale PG`);
-      await redisWarm(playlistId, pgIds);
+      try {
+        await redisWarm(playlistId, pgIds);
+      } catch (err) {
+        console.warn(`[registry] Could not warm Redis cache: ${err.message}`);
+      }
       return new Set(pgIds);
     }
     const resetsAt = quotaResetsAt();
@@ -406,12 +667,16 @@ async function syncRegistry(jobId, log, { forceSync = false } = {}) {
 
   const ytIds  = await syncFromYouTube(playlistId, jobId, log);
   const merged = [...new Set([...pgIds, ...ytIds])];
-  await redisWarm(playlistId, merged);
+  try {
+    await redisWarm(playlistId, merged);
+  } catch (err) {
+    console.warn(`[registry] Could not warm Redis cache: ${err.message}`);
+  }
   await log.info(`[registry] job=${jobId} registry ready — ${merged.length} total videos`);
   return new Set(merged);
 }
 
-// ── Filesystem guard ─────────────────────────────────────────────────────
+// ── Filesystem guard & recursive discovery ───────────────────────────────
 
 /**
  * Confirms the media directory the workers read from is actually mounted
@@ -431,211 +696,179 @@ async function check_if_dir_is_accessible(dir) {
 
 // ── Batch job ─────────────────────────────────────────────────────────────
 
-const VIDEO_EXT = new Set(['.mp4', '.mkv', '.mov', '.avi', '.flv', '.wmv']);
+const isQuotaError = (message) => [
+  'exceeded the number of videos',
+  'The request cannot be completed because you have exceeded',
+  'Quota exceeded',
+  'QUOTA_EXHAUSTED',
+].some((text) => message.includes(text));
 
-// Where videos live inside the container. Override with UPLOAD_DIR in .env.
-const UPLOAD_BASE_DIR  = process.env.UPLOAD_DIR ?? '/media/grouped';
-const SKIP_DIR_NAMES   = new Set(['skipped', 'uploaded']);   // legacy sub-dirs, never re-scan
-const MAX_SCAN_DEPTH   = 6;
-
-/** All video files under `dir` (recursive, sorted, hidden + legacy dirs skipped). */
-function listVideoFiles(dir, depth = 0) {
-  let entries;
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return []; }
-  const out = [];
-  for (const e of entries) {
-    if (e.name.startsWith('.')) continue;
-    const full = path.join(dir, e.name);
-    if (e.isDirectory()) {
-      if (depth < MAX_SCAN_DEPTH && !SKIP_DIR_NAMES.has(e.name)) out.push(...listVideoFiles(full, depth + 1));
-    } else if (e.isFile() && VIDEO_EXT.has(path.extname(e.name).toLowerCase())) {
-      out.push(full);
-    }
-  }
-  return out.sort();
-}
+const emptyResult = (stopReason, extra = {}) => ({
+  results: [], uploaded: 0, skipped: 0, errors: 0, stopReason, ...extra,
+});
 
 async function handleBatch(job) {
   const log = new Logger('worker3:batch', job);
-  const { groupedDir, batchSize = 15, forceRegistrySync = false } = job.data;
+  const jobData = job?.data ?? {};
+  const batchSize = parsePositiveInt(jobData.batchSize, UPLOAD_BATCH_SIZE, { min: 1, max: 500 });
 
-  await log.info(`━━ Batch upload start ━━ dir=${groupedDir} batchSize=${batchSize}`);
+  await log.info(`━━ Batch upload start ━━ root=${UPLOAD_ROOT_DIR} batchSize=${batchSize}`);
 
   if (!process.env.YT_CLIENT_ID || !process.env.YT_REFRESH_TOKEN) {
     await log.error('Missing YT credentials in environment');
     throw new Error('Missing YT credentials');
   }
 
-  // Don't depend on the job's folder: old jobs name folders that no longer exist.
-  // Use the job's dir if it is still there, otherwise upload whatever is under the base dir.
-  const pid = process.env.YT_UPLOADS_PLAYLIST_ID ?? 'unknown';
-  let scanDir = UPLOAD_BASE_DIR;
-  if (groupedDir && fs.existsSync(groupedDir)) {
-    scanDir = groupedDir;
-  } else if (groupedDir) {
-    await log.warn(`groupedDir not found: ${groupedDir} — scanning ${UPLOAD_BASE_DIR} instead`);
-  }
-  if (!fs.existsSync(scanDir)) {
-    await log.error(`Upload dir not found: ${scanDir}`);
-    throw new Error(`Upload dir not found: ${scanDir}`);
+  if (!(await check_if_dir_is_accessible(UPLOAD_ROOT_DIR))) {
+    await log.error(`Upload root dir not accessible: ${UPLOAD_ROOT_DIR}`);
+    return emptyResult('upload_dir_inaccessible', { abortReason: 'upload_dir_inaccessible' });
   }
 
-  // Replay uploads that reached YouTube but not Postgres, BEFORE any dedup check.
+  let playlistId = PLAYLIST_ID_ENV || 'unknown';
+  try {
+    playlistId = await resolvePlaylistId(log);
+  } catch (err) {
+    await log.warn(`Could not resolve playlist ID upfront (${err.message}); falling back to env/unknown`);
+  }
+
+  const release = await acquireBatchLock(playlistId);
+  if (!release) {
+    await log.warn('Another batch is already running — nothing to do');
+    return emptyResult('batch_already_running');
+  }
+
+  try {
+    return await runBatch(job, log, playlistId, batchSize);
+  } finally {
+    await release();
+  }
+}
+
+async function runBatch(job, log, playlistId, batchSize) {
+  // Replay uploads that reached YouTube but not Postgres BEFORE any dedup check.
   await recoverOrphans(log);
 
-  // Drop already-uploaded files BEFORE applying batchSize. Files are not moved after
-  // upload, so taking "the first N" would stall once those N are done.
-  const knownFilenames = await pgLoadFilenames(pid);
-  const allFiles   = listVideoFiles(scanDir);
-  const pending    = allFiles.filter(f => !knownFilenames.has(path.basename(f).toLowerCase()));
-  const videoFiles = pending.slice(0, batchSize);
-  await log.info(`Scanned ${scanDir}: ${allFiles.length} video(s), ${allFiles.length - pending.length} already uploaded, ${pending.length} pending`);
-
-  await log.info(`Videos to upload: ${videoFiles.length}`);
-  if (!videoFiles.length) {
-    return { results: [], skipped: allFiles.length - pending.length, uploaded: 0 };
+  // job.data.forceRescan: forget folder progress and filename cache.
+  if (job?.data?.forceRescan) {
+    await getRedis().del(
+      lastFolderKeyFor(playlistId), folderIndexKeyFor(playlistId), filenamesKeyFor(playlistId),
+    );
   }
 
-  const readable = videoFiles.filter(f => {
-    try { fs.accessSync(f, fs.constants.R_OK); return true; } catch { return false; }
-  });
+  const results = [];
+  let uploaded = 0;
+  let skipped = 0;
+  let errors = 0;
+  let attempts = 0;
+  let stopReason = 'completed';
+  let registry = null;
 
-  await log.info('Resolving registry (Redis → PG → YouTube API)...');
-  let registry;
-  try {
-    registry = await syncRegistry(job.id, log, { forceSync: forceRegistrySync });
-  } catch (err) {
-    if (err.message === 'QUOTA_EXHAUSTED') {
-      return { results: [], skipped: videoFiles.length, uploaded: 0, abortReason: 'quota_exhausted' };
-    }
-    throw err;
-  }
+  const cursor = await getLastOpenedFolder(playlistId);
 
-  const results  = [];
-  let uploaded   = 0;
-  let skipped    = 0;
-
-  for (const file of readable) {
-    if (await isQuotaExhausted()) {
-      await log.error(`Quota exhausted mid-batch (${await getQuotaUsed()}/${QUOTA_DAILY_LIMIT}) — stopping`);
-      results.push({ file, status: 'skipped', reason: 'quota_exhausted' });
-      skipped++;
+  for await (const folder of foldersFromCursor(playlistId, cursor)) {
+    if (folder.done) continue;
+    if (!folder.files.length) {
+      await saveFolderState(playlistId, folder, true);
       continue;
     }
 
-    try {
-      const filename = path.basename(file);
-
-      // Check the registry BEFORE uploading. Checking afterwards (the old
-      // behaviour) meant the file had already been streamed to YouTube and
-      // written into yt_registry by the time we found out it was a
-      // duplicate — burning quota and creating a second video on the
-      // channel for something we were about to skip anyway.
-      const filenameExists = await check_if_filename_exists_in_registry(pid, filename);
-
-      if (filenameExists) {
-        await log.warn(`Filename ${filename} already exists in registry — skipping upload (no YouTube call made)`);
-        // move and tag the file as skipped to prevent re-processing in future batches
-        const skippedDir = path.join(path.dirname(file), 'skipped');
-        if (!fs.existsSync(skippedDir)) {
-          // DO nothing now
-//          fs.mkdirSync(skippedDir);
-        }
-        const destPath = path.join(skippedDir, `${path.basename(file, path.extname(file))}_skipped${path.extname(file)}`);
-          // DO not rename now 
-        //      fs.renameSync(file, destPath);
-        console.log(`Moved ${file} → ${destPath}`);
-
-        results.push({ file, status: 'skipped', reason: 'filename_exists' });
-        skipped++;
-        continue;
+    // Sync once, and only when there is a folder to check. It runs first so
+    // titles pulled from YouTube are included in the duplicate check.
+    if (!registry) {
+      try {
+        registry = await syncRegistry(job.id, log, { forceSync: Boolean(job?.data?.forceRegistrySync) });
+      } catch (err) {
+        if (err.message !== 'QUOTA_EXHAUSTED') throw err;
+        return emptyResult('quota_exhausted', { abortReason: 'quota_exhausted' });
       }
+    }
 
-      const r = await uploadVideo(file, path.basename(file, path.extname(file)), log);
-      const videoId = r.videoId;
+    const known = await findKnownFilenames(playlistId, folder.files.map((f) => path.basename(f)));
+    const pending = folder.files.filter((f) => !known.has(path.basename(f).toLowerCase()));
+    skipped += folder.files.length - pending.length;
 
-      // 1. In-memory registry
-      registry.add(videoId);
+    if (!pending.length) {
+      await saveFolderState(playlistId, folder, true);
+      continue;
+    }
 
-      // 2. PG already written by uploadVideo — but ensure filename is stored.
-      //    If uploadVideo parked it as an orphan (PG down) skip this; recoverOrphans() replays it.
-      if (!r.orphaned) {
-        await pgUpsertBatch(pid, [{ videoId, title: r.title ?? filename, filename }]);
-      } else {
-        await log.warn(`${filename} (${videoId}) is on YouTube but parked in the orphan queue — will sync to Postgres later`);
+    await saveLastOpenedFolder(playlistId, folder.dir);
+    await log.info(`Folder ${folder.dir}: ${pending.length} pending`);
+
+    let clean = true;       // no errors or unreadable files
+    let finished = true;    // every pending file was looked at
+
+    for (const file of pending) {
+      if (attempts >= batchSize) {
+        finished = false;
+        break;
       }
-
-      // move file to "uploaded" subdir
-      // tag filename_<videoId> with videoId to prevent collisions and for easier tracing
-      // add videoId to filename to prevent collisions and for easier tracing
-      // hide it, so app wont process it again if the batch is re-run
-
-        try{
-
-          const uploadedDir = path.join(path.dirname(file), 'uploaded');
-        if (!fs.existsSync(uploadedDir)) {
-          // DO nothing now
-//// Do no
-//           fs.mkdirSync(uploadedDir);
-        }
-        const destPath = path.join(uploadedDir, `${path.basename(file, path.extname(file))}_${videoId}${path.extname(file)}`);
-     
-        //  fs.renameSync(file, destPath);
-        console.log(`Moved ${file} → ${destPath}`);
-
-        //hide the file so that it is not processed again if the batch is re-run
-        //fs.chmodSync(destPath, 0o000);
-        console.log(`Hid ${destPath}`);
-        }catch(err){
-          await log.error(`Failed to move file ${file} after upload: ${err.message}`);
-          return { results: [], skipped: videoFiles.length, uploaded: 0, abortReason: 'file_move_failed' };
-
-        }
-
-        
-
-
-      // 3. Incremental Redis update — delegated to the registry service so
-      //    there's one place that knows the cache key shape and TTL.
-      if (!r.orphaned) await redisAppend(pid, videoId);
-
-      results.push({ file, ...r, status: 'ok' });
-      uploaded++;
-
-        } catch (err) {
-    console.error(err);
-    console.error(err.stack);
-    results.push({ file, status: 'error', error: err.message });
-      /*if (
-        err.message.includes('exceeded the number of videos') ||
-        err.message.includes('The request cannot be completed because you have exceeded')
-      ) {
-        await log.error('Quota exhausted during upload — stopping batch');
+      if (await isQuotaExhausted()) {
+        await log.error(`Quota exhausted (${await getQuotaUsed()}/${QUOTA_DAILY_LIMIT}) — stopping`);
+        stopReason = 'quota_exhausted';
+        finished = false;
         break;
       }
 
-      */
+      const filename = path.basename(file);
+      try {
+        try {
+          await fs.promises.access(file, fs.constants.R_OK);
+        } catch {
+          clean = false;
+          skipped++;
+          results.push({ file, status: 'skipped', reason: 'unreadable' });
+          continue;
+        }
 
-          // We now will check why its catch but we will need to shut it down
-          // for any error app need to shutdown, swarm will restart and new process will be sent
-          if (
-            err.message.includes('exceeded the number of videos') ||
-            err.message.includes('The request cannot be completed because you have exceeded') ||
-            err.message.includes('Quota exceeded')
-          ) {
-            await log.error('Quota exhausted during upload — stopping batch');
-            // shutdown the process so that swarm will restart it and new process will be sent
-            process.exit(1);
-          } else {
-            await log.error(`Error uploading ${file}: ${err.message}`);
-          }
+        // Re-check right before upload (same name in different case, other jobs).
+        if (await check_if_filename_exists_in_registry(playlistId, filename)) {
+          skipped++;
+          results.push({ file, status: 'skipped', reason: 'filename_exists' });
+          continue;
+        }
 
+        attempts++;
+        const r = await uploadVideo(file, path.basename(file, path.extname(file)), log);
+        if (r.videoId) registry.add(r.videoId);
+        uploaded++;
+        results.push({ file, ...r, status: 'ok' });
+        await cacheFilenames(playlistId, [filename]);
 
+        if (r.orphaned) {
+          await log.warn(`${filename} (${r.videoId}) is on YouTube but parked in the orphan queue`);
+        } else if (r.videoId) {
+          await pgUpsertBatch(playlistId, [{ videoId: r.videoId, title: r.title ?? filename, filename }]);
+          await redisAppend(playlistId, r.videoId);
+        }
+      } catch (err) {
+        const message = err?.message ?? String(err);
+        errors++;
+        clean = false;
+        results.push({ file, status: 'error', error: message });
+
+        if (isQuotaError(message)) {
+          await log.error('Quota exhausted during upload — stopping batch cleanly');
+          stopReason = 'quota_exhausted';
+          finished = false;
+          break;
+        }
+        await log.error(`Error uploading ${file}: ${message}`);
+      }
     }
+
+    // A folder with failures is moved past too, so it cannot block the queue;
+    // it is not marked done, so it is retried when the walk wraps around.
+    if (finished) await saveLastOpenedFolder(playlistId, folder.dir, true);
+    await saveFolderState(playlistId, folder, finished && clean);
+
+    if (stopReason === 'quota_exhausted' || attempts >= batchSize) break;
   }
 
-  await log.info(`Batch complete: ${uploaded} uploaded, ${skipped} skipped, ${results.filter(r => r.status === 'error').length} errors`);
-  return { results, uploaded, skipped };
+  if (!results.length && stopReason === 'completed') stopReason = 'no_pending_media';
+
+  await log.info(`Batch complete: ${uploaded} uploaded, ${skipped} skipped, ${errors} errors (stopReason=${stopReason})`);
+  return { results, uploaded, skipped, errors, stopReason };
 }
 
 module.exports = {
@@ -647,9 +880,11 @@ module.exports = {
   persistUpload,
   queueOrphan,
   recoverOrphans,
-  pgLoadFilenames,
   resolvePlaylistId,
+  findKnownFilenames,
   check_if_filename_exists_in_registry,
   check_if_dir_is_accessible,
   redisAppend,
+  getLastOpenedFolder,
+  saveLastOpenedFolder,
 };
