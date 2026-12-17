@@ -8,22 +8,25 @@ require('dotenv/config');
  *          + registry & folder-resume helpers
  *
  * NOTE: must stay CommonJS. Do NOT mix `import` and `require`, and do NOT use
- * `export default` — index.js does `const { handleBatch } = require(...)`,
- * which returns `undefined` for an ES-module default export.
+ * `export default`.
  *
- * Folder layout: UPLOAD_DIR/<folder>/.../<media>. No "grouped" folder is needed.
- * Folders are walked lazily, one at a time, in a stable sorted order. Redis holds:
- *   - the last opened folder, so the next job resumes there
- *   - a per-folder index (mtime, sub-folders, done flag), so an unchanged,
- *     finished folder costs one stat() instead of a rescan and duplicate check
- *   - known filenames, checked before Postgres
- *   - a lock, so two batch jobs never upload the same folder at once
+ * ── REGISTRY NAMING RULE (the fix for duplicates) ────────────────────────
+ * The registry identity of a file is its NAME WITHOUT THE MEDIA EXTENSION,
+ * compared case-insensitively:   "20250603_160914.mp4" -> "20250603_160914".
+ *   - registryName(x)  = stem, original case (what gets STORED)
+ *   - registryKey(x)   = stem, lower-case     (what gets COMPARED / cached)
+ * Every write (persistUpload, pgUpsertBatch, cacheFilenames) and every read
+ * (findKnownFilenames, Redis, orphan queue) goes through these two helpers,
+ * so an extension can never leak into the registry or break a lookup again.
+ * The Postgres lookup additionally strips extensions from stored filename AND
+ * title, so legacy rows written the wrong way still match.
  *
- * Registry: three-tier lookup for the video-ID set (Redis -> Postgres -> YouTube API).
- * Filename duplicate checks go to Postgres (plus the Redis orphan queue).
- * Orphaned uploads (on YouTube, Postgres write failed) are parked in the Redis
- * hash `yt:orphaned_uploads` and replayed by recoverOrphans() at the start of
- * every job and every worker startup.
+ * Duplicate defence, in layers:
+ *   1. Redis set of known keys
+ *   2. Postgres match on filename OR title (extension-insensitive)
+ *   3. Orphan queue (on YouTube, Postgres write pending)
+ *   4. Per-name lock (in-process + Redis) held across check -> upload -> persist
+ *   5. Unique index in Postgres (see registry_migration.sql)
  */
 
 const fs          = require('fs');
@@ -70,15 +73,43 @@ const UPLOAD_SCAN_MAX_DEPTH      = parsePositiveInt(process.env.UPLOAD_SCAN_MAX_
 const UPLOAD_BATCH_SIZE          = parsePositiveInt(process.env.UPLOAD_BATCH_SIZE, 5, { min: 1, max: 500 });
 const UPLOAD_LAST_FOLDER_TTL_SECS = parsePositiveInt(process.env.UPLOAD_LAST_FOLDER_TTL_SECS, 2592000, { min: 1 });
 const UPLOAD_LOCK_TTL_SECS       = parsePositiveInt(process.env.UPLOAD_LOCK_TTL_SECS, 300, { min: 30 });
+const NAME_LOCK_TTL_SECS         = parsePositiveInt(process.env.UPLOAD_NAME_LOCK_TTL_SECS, 3600, { min: 60 });
 const VIDEO_EXT                  = parseExtensions(process.env.UPLOAD_MEDIA_EXTENSIONS);
 const SKIP_DIR_NAMES             = new Set(['skipped', 'uploaded']);
+
+// Name of the unique index created by registry_migration.sql.
+const FILENAME_UNIQUE_INDEX      = 'yt_registry_playlist_filename_key';
+
+// Postgres regex that matches any media extension at the end of a string.
+const EXT_REGEX = `\\.(${[...VIDEO_EXT]
+  .map((e) => e.slice(1).replace(/[^a-z0-9]/g, ''))
+  .filter(Boolean)
+  .join('|')})$`;
 
 const redisKeyFor       = (playlistId) => `yt:registry:${playlistId}`;
 const filenamesKeyFor   = (playlistId) => `yt:registry_filenames:${playlistId}`;
 const lastFolderKeyFor  = (playlistId) => `yt:last_opened_folder:${playlistId}`;
 const lockKeyFor        = (playlistId) => `yt:batch_lock:${playlistId}`;
+const nameLockKeyFor    = (playlistId, key) => `yt:upload_name_lock:${playlistId}:${key}`;
 // Extensions are part of the key: changing them invalidates old "done" flags.
 const folderIndexKeyFor = (playlistId) => `yt:folder_index:${playlistId}:${[...VIDEO_EXT].sort().join('')}`;
+
+// ── Registry naming (single source of truth) ─────────────────────────────
+
+/** Remove a trailing media extension from any string (no path handling). */
+function stripExt(value) {
+  const s = String(value ?? '').trim();
+  const ext = path.extname(s);
+  return ext && VIDEO_EXT.has(ext.toLowerCase()) ? s.slice(0, -ext.length) : s;
+}
+
+/** Registry name of a file or path: basename WITHOUT media extension. */
+function registryName(value) {
+  return stripExt(path.basename(String(value ?? '').trim()));
+}
+
+/** Comparison key: registryName, lower-cased. */
+const registryKey = (value) => registryName(value).toLowerCase();
 
 function comparePaths(a, b) {
   if (a === b) return 0;
@@ -98,6 +129,7 @@ function isSameOrInsideRoot(targetPath, rootPath) {
   if (resolvedTarget === resolvedRoot) return true;
   return isPathInsideRoot(resolvedTarget, resolvedRoot);
 }
+
 // ── Tier 1: Redis ────────────────────────────────────────────────────────
 
 async function redisLoad(playlistId) {
@@ -301,6 +333,49 @@ async function acquireBatchLock(playlistId) {
   };
 }
 
+// ── Per-name upload lock (check -> upload -> persist is one critical section)
+
+const inFlight = new Set();
+
+/**
+ * Lock on one registry name, in-process AND in Redis (so it also holds across
+ * worker processes). Returns release() or null if somebody else is already
+ * uploading this name. If Redis is down the in-process lock still applies.
+ */
+async function acquireNameLock(playlistId, key) {
+  const memKey = `${playlistId}::${key}`;
+  if (inFlight.has(memKey)) return null;
+  inFlight.add(memKey);
+
+  const redisKey = nameLockKeyFor(playlistId, key);
+  const token = randomUUID();
+  let holdsRedis = false;
+
+  try {
+    const ok = await getRedis().set(redisKey, token, 'EX', NAME_LOCK_TTL_SECS, 'NX');
+    if (!ok) {
+      inFlight.delete(memKey);
+      return null;
+    }
+    holdsRedis = true;
+  } catch (err) {
+    console.warn(`[lock] Redis name lock unavailable (${err.message}) — using in-process lock only`);
+  }
+
+  return async () => {
+    inFlight.delete(memKey);
+    if (!holdsRedis) return;
+    try {
+      await getRedis().eval(
+        "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0",
+        1, redisKey, token,
+      );
+    } catch (err) {
+      console.warn(`[lock] Name lock release failed (expires on its own): ${err.message}`);
+    }
+  };
+}
+
 // ── Tier 2: Postgres ─────────────────────────────────────────────────────
 
 async function pgLoad(playlistId) {
@@ -322,8 +397,9 @@ async function pgUpsertBatch(playlistId, items) {
   const unique = [...new Map(normalised.map((i) => [i.videoId, i])).values()];
 
   const ids       = unique.map((i) => i.videoId);
-  const titles    = unique.map((i) => i.title ?? null);
-  const filenames = unique.map((i) => i.filename ?? null);
+  // Never store a media extension, whatever the caller passed.
+  const titles    = unique.map((i) => (i.title ? stripExt(i.title) : null));
+  const filenames = unique.map((i) => (i.filename ? registryName(i.filename) : null));
 
   await db.query(
     `INSERT INTO yt_registry (video_id, playlist_id, title, filename, synced_at)
@@ -339,8 +415,16 @@ async function pgUpsertBatch(playlistId, items) {
 /**
  * Durable record of a completed upload: `videos` + `yt_registry` in ONE
  * transaction. Idempotent (ON CONFLICT), so it is safe to replay.
+ * The filename and title are ALWAYS stored without extension.
+ *
+ * Returns { duplicate: false } normally. If the unique index rejects the row
+ * (the same name is already registered under a different video), returns
+ * { duplicate: true } instead of throwing, so orphan replay cannot loop.
  */
 async function persistUpload({ videoId, url, title, filename, groupedName = null, playlistId }) {
+  const name       = registryName(filename);
+  const cleanTitle = stripExt(title || '') || name;
+
   const client = await db.connect();
   try {
     await client.query('BEGIN');
@@ -349,7 +433,7 @@ async function persistUpload({ videoId, url, title, filename, groupedName = null
       `INSERT INTO videos (yt_url, yt_video_id, title, grouped_name)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (yt_video_id) DO NOTHING`,
-      [url, videoId, title || filename, groupedName],
+      [url, videoId, cleanTitle, groupedName],
     );
 
     await client.query(
@@ -359,13 +443,21 @@ async function persistUpload({ videoId, url, title, filename, groupedName = null
          SET synced_at = NOW(),
              title     = EXCLUDED.title,
              filename  = EXCLUDED.filename`,
-      [videoId, playlistId, title || filename, filename],
+      [videoId, playlistId, cleanTitle, name],
     );
 
     await client.query('COMMIT');
-    await cacheFilenames(playlistId, [filename]);
+    await cacheFilenames(playlistId, [name]);
+    return { duplicate: false };
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch { /* connection may be gone */ }
+    if (e?.code === '23505' && e?.constraint === FILENAME_UNIQUE_INDEX) {
+      console.error(
+        `[registry] DUPLICATE: "${name}" is already registered for ${playlistId}; `
+        + `YouTube video ${videoId} is an extra copy and should be deleted.`,
+      );
+      return { duplicate: true };
+    }
     throw e;
   } finally {
     client.release();
@@ -395,6 +487,34 @@ async function pgNeedsRefresh(playlistId) {
   if (!meta || meta.total_videos === 0) return true;
   const ageHours = (Date.now() - new Date(meta.last_full_sync).getTime()) / 3_600_000;
   return ageHours > REGISTRY_PG_SYNC_MAX_AGE_H;
+}
+
+// ── Self-healing: strip extensions that older code stored ────────────────
+
+let namesRepaired = false;
+
+/**
+ * Once per process: rewrite yt_registry.filename values that still carry a
+ * media extension. Never throws (e.g. if rewriting would collide with the
+ * unique index, the duplicates need cleaning first — see registry_migration.sql;
+ * lookups still work meanwhile because they are extension-insensitive).
+ */
+async function repairRegistryNames(log) {
+  if (namesRepaired) return 0;
+  namesRepaired = true;
+  try {
+    const { rowCount } = await db.query(
+      `UPDATE yt_registry
+          SET filename = regexp_replace(filename, $1::text, '', 'i')
+        WHERE filename ~* $1::text`,
+      [EXT_REGEX],
+    );
+    if (rowCount) await log.warn(`[registry] Stripped media extension from ${rowCount} stored filename(s)`);
+    return rowCount;
+  } catch (err) {
+    await log.warn(`[registry] Could not repair stored filenames: ${err.message}`);
+    return 0;
+  }
 }
 
 // ── Orphaned uploads (uploaded to YouTube, Postgres write failed) ─────────
@@ -450,7 +570,7 @@ async function recoverOrphans(log) {
       await getRedis().hdel(ORPHAN_KEY, o.videoId);
       await redisAppend(o.playlistId, o.videoId);
       recovered += 1;
-      await log.info(`[registry] Recovered orphan ${o.videoId} (${o.filename})`);
+      await log.info(`[registry] Recovered orphan ${o.videoId} (${registryName(o.filename)})`);
     } catch (err) {
       await log.warn(`[registry] Orphan ${o.videoId} still not recoverable: ${err.message}`);
     }
@@ -460,9 +580,9 @@ async function recoverOrphans(log) {
 
 // ── Filename duplicate check ─────────────────────────────────────────────
 
-/** Never throws: Postgres stays the source of truth. */
+/** Stores registry KEYS (stem, lower-case). Never throws. */
 async function cacheFilenames(playlistId, filenames) {
-  const names = filenames.filter(Boolean).map((f) => String(f).toLowerCase());
+  const names = [...new Set(filenames.filter(Boolean).map(registryKey).filter(Boolean))];
   if (!names.length) return;
   try {
     const key = filenamesKeyFor(playlistId);
@@ -474,16 +594,18 @@ async function cacheFilenames(playlistId, filenames) {
 }
 
 /**
- * Which of these filenames are already uploaded? Returns a Set (lower-cased).
+ * Which of these names are already uploaded? Accepts file names, paths or
+ * titles, with or without extension. Returns a Set of registry KEYS
+ * (stem, lower-case) — test membership with registryKey(x).
  *   1. Redis set
- *   2. ONE Postgres query for the misses. Rows synced from YouTube have no
- *      filename, so those are matched on title = filename without extension.
+ *   2. ONE Postgres query for the misses, matching stored filename OR title
+ *      with any media extension stripped (so legacy rows still match)
  *   3. Orphan queue (on YouTube, Postgres write still pending)
  * A Redis miss is never trusted on its own. Throws if Postgres fails, so
  * nothing is uploaded unchecked.
  */
 async function findKnownFilenames(playlistId, filenames) {
-  const names = [...new Set(filenames.map((f) => String(f).toLowerCase()))];
+  const names = [...new Set(filenames.map(registryKey).filter(Boolean))];
   const known = new Set();
   if (!names.length) return known;
 
@@ -500,23 +622,25 @@ async function findKnownFilenames(playlistId, filenames) {
   const misses = names.filter((n) => !known.has(n));
   if (!misses.length) return known;
 
-  const stem = (n) => path.basename(n, path.extname(n));
   const { rows } = await db.query(
-    `SELECT LOWER(filename) AS f, LOWER(title) AS t
+    `SELECT LOWER(regexp_replace(COALESCE(filename, ''), $3::text, '', 'i')) AS f,
+            LOWER(regexp_replace(COALESCE(title, ''),    $3::text, '', 'i')) AS t
        FROM yt_registry
       WHERE playlist_id = $1
-        AND (LOWER(filename) = ANY($2::text[])
-             OR (filename IS NULL AND LOWER(title) = ANY($3::text[])))`,
-    [playlistId, misses, misses.map(stem)],
+        AND (LOWER(regexp_replace(COALESCE(filename, ''), $3::text, '', 'i')) = ANY($2::text[])
+          OR LOWER(regexp_replace(COALESCE(title, ''),    $3::text, '', 'i')) = ANY($2::text[]))`,
+    [playlistId, misses, EXT_REGEX],
   );
-  const byName = new Set(rows.map((r) => r.f).filter(Boolean));
-  const byTitle = new Set(rows.filter((r) => !r.f).map((r) => r.t));
-  const found = misses.filter((n) => byName.has(n) || byTitle.has(stem(n)));
+  const inPg = new Set(rows.flatMap((r) => [r.f, r.t]).filter(Boolean));
+  const found = misses.filter((n) => inPg.has(n));
 
   try {
     for (const o of await listOrphans()) {
-      const name = String(o.filename ?? '').toLowerCase();
-      if (o.playlistId === playlistId && misses.includes(name)) found.push(name);
+      if (o.playlistId !== playlistId) continue;
+      for (const candidate of [o.filename, o.title]) {
+        const k = registryKey(candidate ?? '');
+        if (k && misses.includes(k)) found.push(k);
+      }
     }
   } catch { /* orphan queue unreadable — PG result is still valid */ }
 
@@ -527,7 +651,7 @@ async function findKnownFilenames(playlistId, filenames) {
 
 async function check_if_filename_exists_in_registry(playlistId, filename) {
   const known = await findKnownFilenames(playlistId, [filename]);
-  return known.has(String(filename).toLowerCase());
+  return known.has(registryKey(filename));
 }
 
 // ── Tier 3: YouTube API ──────────────────────────────────────────────────
@@ -724,11 +848,14 @@ async function handleBatch(job) {
     return emptyResult('upload_dir_inaccessible', { abortReason: 'upload_dir_inaccessible' });
   }
 
-  let playlistId = PLAYLIST_ID_ENV || 'unknown';
+  // No 'unknown' fallback: the lock, folder cursor, dedup lookups and saved
+  // records must all use the SAME real playlist ID or duplicates slip through.
+  let playlistId;
   try {
     playlistId = await resolvePlaylistId(log);
   } catch (err) {
-    await log.warn(`Could not resolve playlist ID upfront (${err.message}); falling back to env/unknown`);
+    await log.error(`Cannot resolve uploads playlist ID: ${err.message}`);
+    return emptyResult('playlist_unresolved', { abortReason: 'playlist_unresolved' });
   }
 
   const release = await acquireBatchLock(playlistId);
@@ -745,7 +872,9 @@ async function handleBatch(job) {
 }
 
 async function runBatch(job, log, playlistId, batchSize) {
-  // Replay uploads that reached YouTube but not Postgres BEFORE any dedup check.
+  // Fix legacy rows, then replay uploads that reached YouTube but not
+  // Postgres — both BEFORE any dedup check.
+  await repairRegistryNames(log);
   await recoverOrphans(log);
 
   // job.data.forceRescan: forget folder progress and filename cache.
@@ -783,8 +912,9 @@ async function runBatch(job, log, playlistId, batchSize) {
       }
     }
 
-    const known = await findKnownFilenames(playlistId, folder.files.map((f) => path.basename(f)));
-    const pending = folder.files.filter((f) => !known.has(path.basename(f).toLowerCase()));
+    // Keys are extension-less and lower-case on BOTH sides of this comparison.
+    const known = await findKnownFilenames(playlistId, folder.files);
+    const pending = folder.files.filter((f) => !known.has(registryKey(f)));
     skipped += folder.files.length - pending.length;
 
     if (!pending.length) {
@@ -821,7 +951,8 @@ async function runBatch(job, log, playlistId, batchSize) {
           continue;
         }
 
-        // Re-check right before upload (same name in different case, other jobs).
+        // Re-check right before upload (same stem with another extension or
+        // case, other jobs, files uploaded earlier in this very batch).
         if (await check_if_filename_exists_in_registry(playlistId, filename)) {
           skipped++;
           results.push({ file, status: 'skipped', reason: 'filename_exists' });
@@ -829,16 +960,27 @@ async function runBatch(job, log, playlistId, batchSize) {
         }
 
         attempts++;
-        const r = await uploadVideo(file, path.basename(file, path.extname(file)), log);
+        // uploadVideo re-checks under a per-name lock and may still skip.
+        const r = await uploadVideo(file, registryName(file), log);
+
+        if (r.status === 'skipped') {
+          attempts--;
+          skipped++;
+          results.push({ file, ...r });
+          continue;
+        }
+
         if (r.videoId) registry.add(r.videoId);
         uploaded++;
         results.push({ file, ...r, status: 'ok' });
-        await cacheFilenames(playlistId, [filename]);
+        await cacheFilenames(playlistId, [file]);
 
         if (r.orphaned) {
           await log.warn(`${filename} (${r.videoId}) is on YouTube but parked in the orphan queue`);
+        } else if (r.duplicateOnYouTube) {
+          await log.error(`${filename} (${r.videoId}) duplicated an existing registry entry — delete this extra video on YouTube`);
         } else if (r.videoId) {
-          await pgUpsertBatch(playlistId, [{ videoId: r.videoId, title: r.title ?? filename, filename }]);
+          // persistUpload (inside uploadVideo) already wrote yt_registry.
           await redisAppend(playlistId, r.videoId);
         }
       } catch (err) {
@@ -880,10 +1022,16 @@ module.exports = {
   persistUpload,
   queueOrphan,
   recoverOrphans,
+  repairRegistryNames,
   resolvePlaylistId,
   findKnownFilenames,
   check_if_filename_exists_in_registry,
   check_if_dir_is_accessible,
+  cacheFilenames,
+  acquireNameLock,
+  registryName,
+  registryKey,
+  stripExt,
   redisAppend,
   getLastOpenedFolder,
   saveLastOpenedFolder,

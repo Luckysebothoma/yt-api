@@ -1,6 +1,24 @@
 'use strict';
 const { db } = require('./db');
 
+// Must match UPLOAD_MEDIA_EXTENSIONS in uploadBatch.js (same defaults).
+const MEDIA_EXTENSIONS = (() => {
+  const defaults = ['mp4', 'mkv', 'mov', 'avi', 'flv', 'wmv'];
+  const raw = process.env.UPLOAD_MEDIA_EXTENSIONS;
+  if (!raw || typeof raw !== 'string') return defaults;
+  const parsed = raw
+    .split(',')
+    .map((e) => e.trim().toLowerCase().replace(/^\./, '').replace(/[^a-z0-9]/g, ''))
+    .filter(Boolean);
+  return parsed.length ? parsed : defaults;
+})();
+
+// Postgres regex: a media extension at the end of a string.
+const EXT_REGEX = `\\.(${MEDIA_EXTENSIONS.join('|')})$`;
+
+// Must match FILENAME_UNIQUE_INDEX in uploadBatch.js.
+const UNIQUE_INDEX = 'yt_registry_playlist_filename_key';
+
 const MIGRATION = `
 BEGIN;
   -- Core registry
@@ -31,6 +49,18 @@ BEGIN;
     last_full_sync TIMESTAMPTZ,
     total_videos   INTEGER     DEFAULT 0,
     updated_at     TIMESTAMPTZ DEFAULT NOW()
+  );
+
+  -- Extra YouTube copies found by the duplicate cleanup below. Nothing is
+  -- deleted automatically: delete these videos on YouTube, then set
+  -- deleted_from_youtube = TRUE.
+  CREATE TABLE IF NOT EXISTS yt_registry_duplicates (
+    video_id             TEXT        PRIMARY KEY,
+    playlist_id          TEXT        NOT NULL,
+    filename             TEXT,
+    kept_video_id        TEXT        NOT NULL,
+    detected_at          TIMESTAMPTZ DEFAULT NOW(),
+    deleted_from_youtube BOOLEAN     NOT NULL DEFAULT FALSE
   );
 
   -- Watch-Later
@@ -89,11 +119,112 @@ COMMIT;
 
 `;
 
+/**
+ * Registry data cleanup. Runs only when needed (a stored name still has an
+ * extension, or the unique index is missing), in ONE transaction under an
+ * advisory lock so concurrent workers don't collide:
+ *   1. drop the unique index (so rewriting names can't trip it)
+ *   2. strip media extensions from stored filenames/titles
+ *   3. record every duplicate (same playlist + same name) except the oldest
+ *      in yt_registry_duplicates, then free their filename. The rows stay, so
+ *      the title match keeps blocking re-uploads and no data is lost.
+ *   4. recreate the unique index: from now on Postgres rejects duplicates.
+ * Failure here never blocks startup; it is retried on the next one.
+ */
+async function cleanRegistry() {
+  const { rows: [state] } = await db.query(
+    `SELECT
+       EXISTS (SELECT 1 FROM yt_registry WHERE filename ~* $1::text)             AS dirty,
+       EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = $2)                    AS has_index`,
+    [EXT_REGEX, UNIQUE_INDEX],
+  );
+  if (!state.dirty && state.has_index) return;
+
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(727401)');
+
+    await client.query(`DROP INDEX IF EXISTS ${UNIQUE_INDEX}`);
+
+    // 2. Strip extensions
+    const names = await client.query(
+      `UPDATE yt_registry
+          SET filename = regexp_replace(filename, $1::text, '', 'i')
+        WHERE filename ~* $1::text`,
+      [EXT_REGEX],
+    );
+    await client.query(
+      `UPDATE yt_registry SET title = regexp_replace(title, $1::text, '', 'i')
+        WHERE title ~* $1::text`,
+      [EXT_REGEX],
+    );
+    await client.query(
+      `UPDATE public.videos SET title = regexp_replace(title, $1::text, '', 'i')
+        WHERE title ~* $1::text`,
+      [EXT_REGEX],
+    );
+    await client.query(
+      `UPDATE yt_watch_later SET filename = regexp_replace(filename, $1::text, '', 'i')
+        WHERE filename ~* $1::text`,
+      [EXT_REGEX],
+    );
+
+    // 3. Record duplicates (keep the oldest), then free their filename
+    const dupes = await client.query(
+      `INSERT INTO yt_registry_duplicates (video_id, playlist_id, filename, kept_video_id)
+       SELECT video_id, playlist_id, filename, kept_video_id
+         FROM (
+           SELECT video_id, playlist_id, filename,
+                  FIRST_VALUE(video_id) OVER w AS kept_video_id,
+                  ROW_NUMBER()          OVER w AS rn
+             FROM yt_registry
+            WHERE filename IS NOT NULL
+           WINDOW w AS (PARTITION BY playlist_id, LOWER(filename)
+                        ORDER BY added_at, video_id)
+         ) d
+        WHERE rn > 1
+       ON CONFLICT (video_id) DO NOTHING`,
+    );
+    await client.query(
+      `UPDATE yt_registry r
+          SET filename = NULL
+         FROM yt_registry_duplicates d
+        WHERE r.video_id = d.video_id AND r.filename IS NOT NULL`,
+    );
+
+    // 4. Enforce uniqueness from now on
+    await client.query(
+      `CREATE UNIQUE INDEX IF NOT EXISTS ${UNIQUE_INDEX}
+         ON yt_registry (playlist_id, LOWER(filename))
+         WHERE filename IS NOT NULL`,
+    );
+
+    await client.query('COMMIT');
+
+    console.log(`[migrate] registry cleaned: ${names.rowCount} filename(s) stripped of extension`);
+    if (dupes.rowCount) {
+      console.warn(
+        `[migrate] ${dupes.rowCount} duplicate YouTube video(s) found — listed in yt_registry_duplicates. `
+        + 'Delete them on YouTube, then set deleted_from_youtube = TRUE.',
+      );
+    }
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch { /* connection may be gone */ }
+    console.warn(`[migrate] Registry cleanup skipped (will retry next startup): ${err.message}`);
+  } finally {
+    client.release();
+  }
+}
+
 async function runMigration() {
-  // Every statement uses IF NOT EXISTS / ADD COLUMN IF NOT EXISTS, so it is
-  // safe to run on every startup.
+  // Schema: every statement uses IF NOT EXISTS / ADD COLUMN IF NOT EXISTS, so
+  // it is safe to run on every startup.
   await db.query(MIGRATION);
   console.log('[migrate] yt_registry + yt_watch_later tables ready');
+
+  // Data cleanup + unique index (idempotent, no-op once clean).
+  await cleanRegistry();
 }
 
 module.exports = { runMigration };

@@ -5,12 +5,14 @@ const express             = require('express');
 const { redisConnection, getRedis } = require('./lib/redis');
 const { db }              = require('./lib/db');
 const { runMigration }    = require('./lib/migrate');
-const { handleBatch }     = require('./jobs/uploadBatch');
+// recoverOrphans comes from the SAME module that writes the registry rows
+// (jobs/uploadBatch), so startup recovery uses the extension-free naming.
+const { handleBatch, recoverOrphans } = require('./jobs/uploadBatch');
 const { handleSingle }    = require('./jobs/uploadSingle');
+const { maintenance, isRemovalRunning, stopRemoval } = require('./jobs/maintenance');
 const { Logger }          = require('./lib/logger');
 const streamRouter        = require('./routes/stream');
 const { workerHeartbeat } = require('./lib/heartbeat');
-const { recoverOrphans }  = require('./lib/registry');
 const {
   setShutdownHandler, requestShutdown, isShuttingDown,
 } = require('./lib/shutdown');
@@ -18,7 +20,7 @@ const {
 const log  = new Logger('worker3');
 
 // Fail fast if a job handler is missing, instead of booting and failing every queued job.
-for (const [name, fn] of Object.entries({ handleBatch, handleSingle })) {
+for (const [name, fn] of Object.entries({ handleBatch, handleSingle, recoverOrphans })) {
   if (typeof fn !== 'function') {
     console.error(`[worker3] FATAL: ${name} is not a function — check src/jobs exports. Refusing to start.`);
     process.exit(1);
@@ -32,6 +34,8 @@ const PORT = Number(process.env.STREAM_PORT ?? 3099);
 const SHUTDOWN_TIMEOUT_MS = Number(process.env.SHUTDOWN_TIMEOUT_MS ?? 15 * 60 * 1000);
 
 async function start() {
+  // Left disabled as before. The duplicate cleanup needs the new tables/index,
+  // so either uncomment this or call  POST /admin/migrate  once.
   //await runMigration();
 
   // Sync any uploads that reached YouTube but never reached Postgres
@@ -72,15 +76,20 @@ async function start() {
   });
 
   app.use('/stream', streamRouter);
+  // Maintenance endpoints; all answer 503 unless ADMIN_TOKEN is set, and 401
+  // without the token. Keep this port off the public internet regardless.
+  app.use('/admin', maintenance());
   app.use((_req, res) => res.status(404).json({ error: 'Not found' }));
 
   const server = app.listen(PORT, () => {
+    log.info(`Hello World`);
     log.info(`HTTP server listening on :${PORT}`);
     log.info(`  GET  /stream/allpaginator?page=1&limit=50`);
     log.info(`  GET  /stream/video/:videoId`);
     log.info(`  GET  /stream/watchlater`);
     log.info(`  DELETE /stream/watchlater/:videoId`);
     log.info(`  POST /stream/watchlater/retry`);
+    log.info(`  /admin/*  maintenance ${process.env.ADMIN_TOKEN ? 'ENABLED' : 'disabled (set ADMIN_TOKEN)'}`);
   });
 
   // ── Graceful shutdown ──────────────────────────────────────────────────────
@@ -99,6 +108,10 @@ async function start() {
     const serverClosed = new Promise((resolve) => server.close(() => resolve()));
     if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
 
+    // A running duplicate removal stops after the video it is deleting, and
+    // must be done before the DB connection closes below.
+    stopRemoval();
+
     try {
       // close() stops fetching new jobs and waits for the active one.
       await worker.close();
@@ -106,6 +119,8 @@ async function start() {
     } catch (err) {
       console.error('[worker3] Error closing worker:', err.message);
     }
+
+    while (isRemovalRunning()) await new Promise((r) => setTimeout(r, 250));
 
     await serverClosed;
 
@@ -126,7 +141,7 @@ async function start() {
     });
   }
 
-  await log.info('worker3 v4 ready — registry tier: Redis → PG → YouTube API | Stream + Watch-Later active');
+  await log.info('worker3 v4 ready — registry tier: Redis → PG → YouTube API | Stream + Watch-Later + Admin active');
 }
 
 process.on('unhandledRejection', (reason) => {
