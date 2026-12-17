@@ -23,16 +23,16 @@ const UNIQUE_LINKS_SQL = `
   ),
   uniq AS (
     SELECT DISTINCT ON (dup_key)
-           video_id, title, filename, added_at AS uploaded_at
+           video_id, title, filename, added_at AS synced_at
       FROM keyed
      ORDER BY dup_key, added_at ASC NULLS LAST, video_id
   )
-  SELECT video_id, title, filename, uploaded_at,
+  SELECT video_id, title, filename, synced_at,
          'https://www.youtube.com/watch?v=' || video_id AS watch_url,
          (COUNT(*) OVER ())::int             AS unique_total,
          (SELECT COUNT(*)::int FROM keyed)   AS eligible_total
     FROM uniq
-   ORDER BY uploaded_at DESC NULLS LAST, video_id
+   ORDER BY synced_at DESC NULLS LAST, video_id
    LIMIT $1 OFFSET $2`;
 
 export async function handleGetLinks(job: Job): Promise<object> {
@@ -46,7 +46,19 @@ export async function handleGetLinks(job: Job): Promise<object> {
 
   const uniqueTotal  = rows[0]?.unique_total   ?? 0;
   const eligibleTotal = rows[0]?.eligible_total ?? 0;
-  const links = rows.map(({ unique_total, eligible_total, ...link }) => link);
+  const links = rows.map(({
+    unique_total,
+    eligible_total,
+    ...link
+  }: {
+    video_id: string;
+    title: string | null;
+    filename: string | null;
+    synced_at: Date | string | null;
+    watch_url: string;
+    unique_total: number;
+    eligible_total: number;
+  }) => link);
 
   await log.info(`Returned ${links.length}/${uniqueTotal} unique links in ${Date.now() - t0}ms`);
   return {
