@@ -92,31 +92,59 @@ BEGIN;
   CREATE INDEX IF NOT EXISTS idx_yt_watch_later_video_id
     ON yt_watch_later (video_id);
 
-
-
-CREATE TABLE IF NOT EXISTS public.videos (
+  -- Videos
+  CREATE TABLE IF NOT EXISTS public.videos (
     id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     yt_url       TEXT NOT NULL,
     yt_video_id  TEXT NOT NULL,
     title        TEXT,
     grouped_name TEXT,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+  );
 
--- Required for ON CONFLICT (yt_video_id) DO NOTHING
-CREATE UNIQUE INDEX IF NOT EXISTS idx_videos_yt_video_id
-    ON public.videos (yt_video_id);
+  -- Patch FIRST: CREATE TABLE IF NOT EXISTS never adds columns to a table that
+  -- already exists, so bring an older public.videos up to the current shape
+  -- BEFORE any index below references these columns. (Missing created_at here
+  -- crash-looped worker3 on databases created by an earlier version.)
+  ALTER TABLE public.videos ADD COLUMN IF NOT EXISTS yt_url       TEXT;
+  ALTER TABLE public.videos ADD COLUMN IF NOT EXISTS yt_video_id  TEXT;
+  ALTER TABLE public.videos ADD COLUMN IF NOT EXISTS title        TEXT;
+  ALTER TABLE public.videos ADD COLUMN IF NOT EXISTS grouped_name TEXT;
+  ALTER TABLE public.videos ADD COLUMN IF NOT EXISTS created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
--- Useful for retrieving videos by group
-CREATE INDEX IF NOT EXISTS idx_videos_grouped_name
+  -- Required for ON CONFLICT (yt_video_id) DO NOTHING.
+  -- If an older table already holds duplicate yt_video_id values the unique
+  -- index cannot be built; warn instead of failing the whole startup. No rows
+  -- are deleted. Remove the duplicates, and the index is created next start.
+  DO $$
+  BEGIN
+    IF EXISTS (
+      SELECT 1 FROM pg_indexes
+       WHERE schemaname = 'public' AND indexname = 'idx_videos_yt_video_id'
+    ) THEN
+      NULL;
+    ELSIF EXISTS (
+      SELECT 1 FROM public.videos
+       WHERE yt_video_id IS NOT NULL
+       GROUP BY yt_video_id HAVING COUNT(*) > 1
+    ) THEN
+      RAISE WARNING 'idx_videos_yt_video_id NOT created: public.videos has duplicate yt_video_id values. '
+                    'Remove duplicates; the index is created on the next startup.';
+    ELSE
+      CREATE UNIQUE INDEX idx_videos_yt_video_id ON public.videos (yt_video_id);
+    END IF;
+  END
+  $$;
+
+  -- Useful for retrieving videos by group
+  CREATE INDEX IF NOT EXISTS idx_videos_grouped_name
     ON public.videos (grouped_name);
 
--- Useful for listing recently inserted videos
-CREATE INDEX IF NOT EXISTS idx_videos_created_at
+  -- Useful for listing recently inserted videos
+  CREATE INDEX IF NOT EXISTS idx_videos_created_at
     ON public.videos (created_at DESC);
 
 COMMIT;
-
 `;
 
 /**
@@ -220,8 +248,15 @@ async function cleanRegistry() {
 async function runMigration() {
   // Schema: every statement uses IF NOT EXISTS / ADD COLUMN IF NOT EXISTS, so
   // it is safe to run on every startup.
-  await db.query(MIGRATION);
-  console.log('[migrate] yt_registry + yt_watch_later tables ready');
+  try {
+    await db.query(MIGRATION);
+  } catch (err) {
+    // Surface WHICH statement failed (Postgres reports position/where), then rethrow:
+    // a half-applied schema must not start serving.
+    console.error(`[migrate] schema migration failed: ${err.message}`);
+    throw err;
+  }
+  console.log('[migrate] yt_registry + yt_watch_later + videos tables ready');
 
   // Data cleanup + unique index (idempotent, no-op once clean).
   await cleanRegistry();

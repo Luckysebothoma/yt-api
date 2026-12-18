@@ -32,7 +32,7 @@ services:
       resources:
         limits:
           cpus: '0.2'
-          memory: 512mb
+          memory: 128mb
 
 #  worker1:
 #    image: 192.168.1.101:5000/yt-stack-worker1:latest
@@ -57,7 +57,7 @@ services:
 #      resources:
 #        limits:
 #          cpus: '0.2'
-#          memory: 512mb
+#          memory: 128mb
 #
   worker2:
     image: 192.168.1.101:5000/yt-stack-worker2:latest
@@ -82,7 +82,7 @@ services:
       resources:
         limits:
           cpus: '0.2'
-          memory: 512mb
+          memory: 128mb
 
   worker3:
     image: 192.168.1.101:5000/yt-stack-worker3:latest
@@ -109,7 +109,7 @@ services:
       resources:
         limits:
           cpus: '0.2'
-          memory: 512mb
+          memory: 128mb
 
   worker4:
     image: 192.168.1.101:5000/yt-stack-worker4:latest
@@ -135,7 +135,7 @@ services:
       resources:
         limits:
           cpus: '0.2'
-          memory: 512mb
+          memory: 128mb
 
 networks:
   medianet:

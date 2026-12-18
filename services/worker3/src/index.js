@@ -36,7 +36,7 @@ const SHUTDOWN_TIMEOUT_MS = Number(process.env.SHUTDOWN_TIMEOUT_MS ?? 15 * 60 * 
 async function start() {
   // Left disabled as before. The duplicate cleanup needs the new tables/index,
   // so either uncomment this or call  POST /admin/migrate  once.
-  //await runMigration();
+  await runMigration();
 
   // Sync any uploads that reached YouTube but never reached Postgres
   // (parked in Redis by a previous run) BEFORE accepting new jobs.
